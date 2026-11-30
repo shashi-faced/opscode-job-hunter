@@ -31,6 +31,7 @@ opscode-jobs tools | agent-manifest
 | `jobs_add` | Jobs read from a page; repeats (same link without tracking parts, or same title + company) skipped |
 | `jobs_score` | 0-100 with reasons, in code |
 | `jobs_list` / `jobs_get` / `jobs_mark` / `jobs_digest` / `jobs_status` | Matches, one job, status changes with notes, the day's best, overview |
+| `jobs_questions` / `jobs_answer_set` | Questions sites asked while applying that wait for the user, and the user's saved answers; every application answers from the profile, the CV and these answers only, and jobs that stopped on a question are applied to again once it is answered (0.8.0) |
 
 Data: `~/.opscode/job-hunter` (or `$OPSCODE_JOBS_HOME`). No passwords or site cookies are stored.
 

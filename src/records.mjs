@@ -330,6 +330,7 @@ export function jobsDraftState(p, now = Date.now()) {
   j.draft.state = p.state;
   j.draft.note = str(p.note, 1000);
   j.draft.updatedAt = new Date(now).toISOString();
+  delete j.draft.retry; // applied again (or stopped again): no longer waiting to be retried
   if (p.state === 'company_site') {
     // The company's own application page, when the browser saw it (a web link only).
     const u = String(p.company_url || '').trim();
@@ -359,6 +360,22 @@ export const jobsApi = {
     j.status = 'replied';
     saveJobs(jobs);
   },
+  /** The user answered the questions these applications stopped on: they wait to be applied to again
+   *  (auto mode picks them up; the Jobs tab shows them with Apply). Returns the ids moved. */
+  retry(ids, now = Date.now()) {
+    const jobs = loadJobs();
+    const moved = [];
+    for (const j of jobs) {
+      if (!ids.includes(j.id) || !j.draft || j.draft.state !== 'needs_you') continue;
+      j.draft.state = 'waiting';
+      j.draft.retry = true;
+      j.draft.note = 'Your answers are saved, so it can be applied to again.';
+      j.draft.updatedAt = new Date(now).toISOString();
+      moved.push(j.id);
+    }
+    if (moved.length) saveJobs(jobs);
+    return moved;
+  },
 };
 
 /** App only: jobs auto mode may write and send an application for (best first). */
@@ -369,7 +386,9 @@ export function autoCandidates(p = {}) {
   const since = Date.now() - days * 86_400_000;
   return loadJobs()
     .filter((j) => sites.includes(j.site) && j.url && (j.score ?? 0) >= min && ['found', 'shortlisted'].includes(j.status)
-      && Date.parse(j.foundAt) >= since && !j.draft) // a draft written for the user's review waits for their click
+      // A draft written for the user's review waits for their click; one that stopped on questions the
+      // user has since answered is applied to again (however long ago it was found).
+      && (j.draft ? j.draft.retry === true && j.draft.state === 'waiting' : Date.parse(j.foundAt) >= since))
     .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
     .slice(0, Math.min(15, Number(p.limit) || 5));
 }

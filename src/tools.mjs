@@ -8,6 +8,7 @@ import {
 import { guide, browserTask, applyTask, inboxTask, replyTask } from './guide.mjs';
 import { INBOX_URLS, messagesAdd, inbox, getThread, replyDraft, replyState, REPLY_STATES } from './messages.mjs';
 import { LIMITS } from './draft.mjs';
+import { questionsList, questionsAdd, questionAnswer, questionRemove, savedAnswers, parseQuestions } from './answers.mjs';
 import { LOGIN_URLS, SITE_NAMES, loginStatus, loginMark, signedIn, searchNeedsSignIn } from './logins.mjs';
 
 const S = { type: 'string' };
@@ -43,6 +44,8 @@ export const TOOL_DEFS = [
   { name: 'jobs_reply_draft', description: 'Keep a reply to one conversation. It waits for the user\'s Send in the Jobs tab: you cannot send it. Never accept, agree or commit for the user (rates, salary, start dates, contracts, interviews times are the user\'s to confirm); answer from the profile only. No contact details on Freelancer.', parameters: { type: 'object', properties: { thread: { type: 'string', description: 'conversation id from jobs_inbox' }, text: { type: 'string', description: 'the reply, ready to send' } }, required: ['thread', 'text'] } },
   { name: 'jobs_login_status', description: 'Which sites the user confirmed being signed in to, with each site\'s sign-in page (login_url). Searches, applications and inbox checks only run on confirmed sites.', parameters: { type: 'object', properties: { sites: { ...A, description: 'sites to check (default: the sites of the saved searches)' } }, required: [] } },
   { name: 'jobs_login_mark', description: 'Record the user\'s answer after you opened a site\'s sign-in page with open_sign_in and asked (ask_question): signed_in true only when the user said they are signed in; skip true when they want to leave that site out for now. Never ask for or record a password or code.', parameters: { type: 'object', properties: { site: { type: 'string', enum: Object.keys(LOGIN_URLS) }, signed_in: { type: 'boolean' }, skip: { type: 'boolean' } }, required: ['site', 'signed_in'] } },
+  { name: 'jobs_questions', description: 'Questions sites asked while applying that wait for the user\'s answer (pending), and the answers the user saved; every application uses the saved answers.', parameters: { type: 'object', properties: { pending: { type: 'boolean', description: 'only the questions waiting for an answer' } }, required: [] } },
+  { name: 'jobs_answer_set', description: 'Save the user\'s answer to an application question: one from jobs_questions (id), or one the user told you (question), e.g. notice period, current or expected CTC, years with a skill. Only what the user said, never your own guess. Applications that stopped on it are applied to again.', parameters: { type: 'object', properties: { id: { type: 'string', description: 'question id from jobs_questions' }, question: { type: 'string', description: 'the question, when it has no id yet' }, answer: { type: 'string', description: 'the user\'s answer, e.g. "30 days"' } }, required: ['answer'] } },
   { name: 'jobs_status', description: 'Overview: profile, saved searches with their last run, counts per status, warnings.', parameters: { type: 'object', properties: {}, required: [] } },
 ];
 
@@ -52,7 +55,7 @@ const line = (j, i) => `${i != null ? `${i + 1}. ` : ''}[${j.score ?? '–'}] ${
 const draftLine = (j) => `- ${j.title}${j.company ? ` — ${j.company}` : ''} (${j.site}, id ${j.id}): ${j.draft.kind.replace('_', ' ')}, ${j.draft.words} words, ${j.draft.state.replace('_', ' ')}${j.draft.note ? ` — ${j.draft.note}` : ''}`;
 
 /** Tools only the app calls (not in TOOL_DEFS, so the agent never has them): the user's decision and the browser's result. */
-export const APP_TOOLS = ['jobs_draft_state', 'jobs_apply_task', 'jobs_inbox_task', 'jobs_messages_add', 'jobs_reply_state', 'jobs_reply_task', 'jobs_auto_candidates', 'jobs_pipeline', 'jobs_won'];
+export const APP_TOOLS = ['jobs_questions_add', 'jobs_question_remove', 'jobs_draft_state', 'jobs_apply_task', 'jobs_inbox_task', 'jobs_messages_add', 'jobs_reply_state', 'jobs_reply_task', 'jobs_auto_candidates', 'jobs_pipeline', 'jobs_won'];
 const threadLine = (t) => `- ${t.from || t.company}${t.company && t.from ? ` (${t.company})` : ''} on ${t.site}, id ${t.id}${t.job ? `, job ${t.job}` : ''}${t.signal ? ` [${t.signal}]` : ''}${t.sensitive ? ' ⚠ money or commitment' : ''}: "${(t.messages.filter((m) => !m.mine).at(-1)?.text || '').slice(0, 200)}"${t.reply?.state && t.reply.state !== 'none' ? ` — reply ${t.reply.state.replace('_', ' ')}` : ''}`;
 
 const searchListText = (l) => (l.length ? l.map((s) => `- ${s.id}: ${SITES[s.site].name}, "${s.query}"${s.location ? ` in ${s.location}` : ''} (last run ${s.lastRunAt || 'never'})`).join('\n') + '\nEach has browser_task in data: hand it to the Browser Agent word for word.' : 'No saved searches yet. Add one with jobs_search_add.');
@@ -110,8 +113,32 @@ const RUN = {
     // The user's choice for jobs applied to on the company's own website: one mode, or one per site.
     const cs = typeof p.company_site === 'string' ? p.company_site : p.company_site && typeof p.company_site === 'object' ? p.company_site[j.site] : null;
     const companySite = j.kind === 'freelance' ? null : cs === 'fill' ? 'fill' : 'leave';
-    return { text: applyTask(j, prof, auto, companySite || 'leave'), data: { job: j.id, submit: !!j.draft.submit, url: j.url, site: j.site, title: j.title, company: j.company, email, company_site: companySite } };
+    // What the browser answers site questions from: the user's saved answers and the CV.
+    let cv = '';
+    if (prof.cv_path) { try { cv = cvRead({ path: prof.cv_path }, process.cwd()).text; } catch { /* the facts and answers still work */ } }
+    return { text: applyTask(j, prof, auto, companySite || 'leave', { answers: savedAnswers(), cv }), data: { job: j.id, submit: !!j.draft.submit, url: j.url, site: j.site, title: j.title, company: j.company, email, company_site: companySite } };
   },
+  jobs_questions: (p) => {
+    const l = questionsList(p, profileOf());
+    const open = l.filter((x) => x.pending), done = l.filter((x) => !x.pending);
+    const t = [
+      open.length ? `Waiting for the user's answer (${open.length}):\n${open.map((x) => `- ${x.q}${x.options?.length ? ` [${x.options.join(' / ')}]` : ''} (id ${x.id}${x.jobs?.length ? `, ${x.jobs.length} application(s) wait on it` : ''})`).join('\n')}` : 'No questions waiting.',
+      done.length ? `Saved answers (${done.length}):\n${done.map((x) => `- ${x.q} → ${x.a} (id ${x.id})`).join('\n')}` : '',
+    ].filter(Boolean);
+    return { text: t.join('\n'), data: l };
+  },
+  jobs_answer_set: (p) => {
+    const r = questionAnswer(p, jobsApi);
+    return { text: `Saved: "${r.item.q}" → ${r.item.a}.${r.retried.length ? ` ${r.retried.length} application(s) that stopped on it can be applied to again.` : ''}`, data: r };
+  },
+  jobs_questions_add: (p) => {
+    // The questions straight from the browser's answer (QUESTION lines), or given as a list.
+    const qs = p.questions ? [].concat(p.questions) : parseQuestions(p.text);
+    if (!qs.length) return { text: 'No questions in the answer.', data: { questions: 0, added: 0, pending: questionsList({ pending: true }).length, list: [] } };
+    const r = questionsAdd({ job: p.job, site: p.site, questions: qs });
+    return { text: `${qs.length} question(s) wait for the user (${r.added.length} new).`, data: { questions: qs.length, added: r.added.length, pending: r.pending, list: qs.map((x) => (typeof x === 'string' ? { q: x } : x)) } };
+  },
+  jobs_question_remove: (p) => { const it = questionRemove(p); return { text: `Removed "${it.q}".`, data: it }; },
   jobs_inbox: (p) => { const l = inbox(p); return { text: l.length ? l.map(threadLine).join('\n') : 'No conversations need a reply.', data: l }; },
   jobs_reply_draft: (p) => {
     const r = replyDraft(p);

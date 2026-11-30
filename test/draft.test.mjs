@@ -96,7 +96,7 @@ test('the apply task: job sites submit only this one application; freelance site
   assert.equal(t.data.submit, true);
   assert.match(t.text, /^USER CONFIRMED: the user approved this one application in the app: "React Developer at Acme on naukri"/);
   assert.match(t.text, /paste the text below EXACTLY/);
-  assert.match(t.text, /do not guess/);
+  assert.match(t.text, /Never guess, never invent/);
   assert.match(t.text, /CV file to upload when the form asks for one and none is attached: \/home\/asha\/cv\.pdf/);
   assert.ok(t.text.includes(LETTER));
   assert.match(t.text, /RESULT: SENT/);

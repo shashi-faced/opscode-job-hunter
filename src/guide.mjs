@@ -63,19 +63,29 @@ ${JOB_FORMAT}
  * The Browser Agent's task for one approved application (built for the app; the agent never gets it).
  * On job sites the user's click in the app is the confirmation to submit THIS application; on
  * freelance sites a proposal costs paid credits, so the form is filled and the user sends it.
+ *
+ * Sites differ and change (a chat panel of questions on Naukri, multi-page forms, pop-ups), so the
+ * browser works in a loop: look at the page, decide what it asks, do that, look again. Questions are
+ * answered from the facts, the user's saved answers and the CV only; a required question none of them
+ * answers is reported (QUESTION lines) for the user to answer once in the Jobs tab.
+ * extra: { answers: [{ q, a }] saved by the user, cv: the CV's text }.
  */
-export function applyTask(job, profile, auto = null, companySite = 'leave') {
+export function applyTask(job, profile, auto = null, companySite = 'leave', extra = {}) {
   const submit = !!job.draft?.submit;
   // Job sites only: some jobs are applied to on the company's own website. The user chose per site in
   // the app (Jobs tab → Company websites) whether those are left for later (the default) or filled in.
   const company = job.kind === 'freelance' ? null : companySite === 'fill' ? 'fill' : 'leave';
   const facts = [
     profile?.name && `Name: ${profile.name}`,
-    profile?.years != null && `Years of experience: ${profile.years}`,
+    profile?.headline && `Headline: ${profile.headline}`,
+    profile?.years != null && `Total years of experience: ${profile.years}`,
     profile?.skills?.length && `Skills: ${profile.skills.join(', ')}`,
     profile?.locations?.length && `Preferred locations: ${profile.locations.join(', ')}${profile.remote ? ' (remote is fine)' : ''}`,
+    profile?.remote && !profile?.locations?.length && 'Remote work is fine',
     profile?.cv_path && `CV file to upload when the form asks for one and none is attached: ${profile.cv_path}`,
   ].filter(Boolean);
+  const answers = [].concat(extra.answers || []).filter((x) => x && x.q && x.a);
+  const cv = String(extra.cv || '').trim().slice(0, 6000);
   const where = `${job.title}${job.company ? ` at ${job.company}` : ''} on ${job.site}`;
   return [
     submit && auto
@@ -85,32 +95,52 @@ export function applyTask(job, profile, auto = null, companySite = 'leave') {
       : `The user approved this proposal for "${where}". Fill it in, but do NOT click Send / Submit a proposal: that spends the user's paid credits, so the user sends it.`,
     `Job page: ${job.url}`,
     '',
+    'How to work: sites differ and change, and anything can show up, so do not follow a fixed path. Work in a loop: look at the page (snapshot), decide what it is asking for right now, do that one thing, then look again. Go on until the application is sent or you have to stop.',
+    '',
     '1. Open the job page. If a sign-in, verification or CAPTCHA page appears, hand it to the user and continue when they are done.',
     '2. Click Apply (or Easy Apply, Apply now, I\'m interested, Submit a proposal).',
     company === 'leave' && '   Company website: if the button says "Apply on company site" (or company website, employer site, apply externally), or Apply takes you to another website, the user chose to leave these for now. Do not fill anything in there and do not create an account. End with RESULT: COMPANY_SITE and the address of the company\'s page if you can see it (the button\'s link, or the page it opened).',
-    company === 'fill' && '   Company website: if Apply takes you to the company\'s own website, carry on there and fill in its application form the same way (steps 3 to 6). If it asks you to create an account, sign in or confirm an e-mail, hand that page to the user (they do it themselves; never make up a password) and continue when they are done.',
+    company === 'fill' && '   Company website: if Apply takes you to the company\'s own website, carry on there and fill in its application form the same way (steps 3 to 5). If it asks you to create an account, sign in or confirm an e-mail, hand that page to the user (they do it themselves; never make up a password) and continue when they are done.',
     company === null && '   If the site sends you to another website, stop there.',
-    '3. Fill the form ONLY with the facts below and what the site already filled in from the user\'s account (leave those as they are).',
-    '4. In the cover letter / message / proposal box, paste the text below EXACTLY, without changing a word. If there is no such box, skip it.',
-    '5. If the form asks anything the facts do not answer (current or expected salary, notice period, work permit, rates, screening questions), do not guess and do not pick an answer: stop.',
+    '3. Then handle whatever the site shows. For example:',
+    `   - A chat or questions panel (Naukri asks one question at a time in a side panel: the question, a "Type message here" box or choice buttons, and Save or Send): answer the question (step 4), ${submit ? 'press Save / Send (add confirmed: true if the browser asks for it: this application is confirmed)' : 'press Save / Send, unless it would send the application: then stop there'}, wait a moment, look again, and repeat with the next question until the panel says the application is sent or closes. If the same question comes back, your answer was refused: read the hint (format, range) and correct it.`,
+    '   - A form, on one page or several (Next, Continue, Review): fill each field (step 4) and go on.',
+    '   - Fields the site already filled from the user\'s account (name, e-mail, phone, CV): leave them as they are. If it asks for a CV and none is attached, upload the CV file named below.',
+    '   - A cover letter / message / proposal box: paste the text below EXACTLY, without changing a word. If there is no such box, skip it.',
+    '   - Pop-ups: cookie banners (decline what is not needed), "complete your profile", "rate us", "get the app", "similar jobs": close or skip them, unless the site will not go on without it.',
+    '   - Ticks this application needs (sharing the CV with this employer, the site\'s terms for applying): tick them. Never tick marketing, newsletters or other offers.',
+    '   - "Already applied" / "You applied on …": there is nothing to do. End with RESULT: SENT already applied before.',
+    '   - The job is closed, expired or no longer taking applications: end with RESULT: FAILED and say so.',
+    '   - A test, assessment, video interview or a call to book: end with RESULT: NEEDS_YOU and say what it asks.',
+    '4. Answering questions: answer ONLY from the facts, the user\'s saved answers and the user\'s CV below. Never guess, never invent, and never pick an answer just to get through.',
+    '   - The same question in other words gets the saved answer ("Notice period" = "How soon can you join?"). Fit the answer to the field: a number box gets the number only ("30" for 30 days, "4" for 4 years; a salary in the unit the field asks, e.g. 18 LPA is "18" in lakhs or "1800000" in rupees); a choice gets the option that means the same.',
+    '   - Total experience comes from the facts. Years with one skill: a saved answer; else only what the CV clearly shows (jobs with dates that name the skill: count those years and round down). A skill the facts, saved answers and CV never mention is a question for the user.',
+    '   - Yes/no questions the facts settle can be answered (a city in the preferred locations, or remote work when remote is fine: yes; a skill in the skills: yes, has experience).',
+    '   - Optional questions none of them answers: leave them empty (or choose "prefer not to say" when offered).',
+    '   - A required question none of them answers: do not answer it. Note every such question you can see (in a chat panel, the current one), then stop, and before the RESULT line write one line per question:',
+    '     QUESTION: <the question exactly as the site asks it> | OPTIONS: <choice 1> / <choice 2>     (the OPTIONS part only when the site offers choices)',
     submit
-      ? '6. When every field is filled, look over the form once, then click the final Submit / Send application button with confirmed: true.'
-      : '6. When the proposal is filled in, stop. Do not click Send or Submit.',
-    '7. End your answer with exactly ONE line:',
+      ? '5. When everything is filled in, look over it once, then click the final Submit / Send / Apply button with confirmed: true (in a chat panel, the last Save sends it). Then look at the page once more: it should say the application was sent ("Applied", "Application submitted", "Thank you for applying").'
+      : '5. When the proposal is filled in, stop. Do not click Send or Submit.',
+    '6. End your answer with exactly ONE line:',
     '   RESULT: SENT                       (the site showed the application was sent)',
     '   RESULT: READY_FOR_YOU <what is left for the user to click>',
-    '   RESULT: NEEDS_YOU <the questions or step the user must answer>',
+    '   RESULT: NEEDS_YOU <the questions or step the user must answer>     (after the QUESTION lines, if any)',
     '   RESULT: FAILED <why>',
     company === 'leave' && '   RESULT: COMPANY_SITE <the company page\'s address>   (only when Apply leads to the company\'s own website)',
     '',
     'Facts about the user:',
     ...facts.map((f) => `- ${f}`),
     '',
+    answers.length ? 'The user\'s saved answers (use them wherever a site asks the same thing):' : 'The user has no saved answers yet.',
+    ...answers.map((x) => `- ${x.q} → ${x.a}`),
+    ...(cv ? ['', 'The user\'s CV (only for questions about their experience; never copy contact details from it into fields):', '---', cv, '---'] : []),
+    '',
     `${job.draft?.kind === 'proposal' ? 'Proposal' : 'Cover letter'} (paste exactly):`,
     '---',
     job.draft?.text || '',
     '---',
-  ].filter((l) => l !== false && l !== null).join('\n');
+  ].filter((l) => l !== false && l !== null && l !== undefined).join('\n');
 }
 
 /** The Browser Agent's read-only task for one site's inbox (built for the app). */
