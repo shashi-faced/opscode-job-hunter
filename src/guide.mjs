@@ -1,5 +1,5 @@
 // The steps of a search run, given to the agent by jobs_guide, and the browser tasks the app builds.
-import { INBOX_URLS as INBOX_URLS_FOR_TASK } from './messages.mjs';
+import { INBOX_URLS as INBOX_URLS_FOR_TASK, MAIL_PROVIDERS } from './messages.mjs';
 
 export const JOB_FORMAT = `{
   "title": "Senior React Developer",
@@ -16,6 +16,14 @@ export const JOB_FORMAT = `{
 }`;
 
 export function browserTask(search) {
+  if (search.recommended) return [
+    `Open ${search.url} in the browser: the jobs ${search.site === 'linkedin' ? 'LinkedIn' : 'Naukri'} recommends for the user. READ ONLY: do not click Apply, Easy Apply, Message or Save, and do not change any setting.`,
+    'If the page is not the recommended jobs list, open "Recommended jobs" (or "Jobs for you") from the site\'s menu.',
+    'If a sign-in, verification or CAPTCHA page appears, hand it to the user (they sign in themselves) and continue when they are done.',
+    'From the list (the first page, up to 20 jobs), return ONLY a JSON array, one object per job, in this format:',
+    JOB_FORMAT,
+    'Copy the text as shown on the page; leave a field "" when it is not shown. Never guess a link: use the link of the job\'s own page.',
+  ].join('\n');
   return [
     `Open ${search.url} in the browser. READ ONLY: do not click Apply, Easy Apply, Submit a proposal, Message or Save, and do not change any setting or filter beyond what is needed to see the list.`,
     'If the page does not show results for the search words, type them into the site\'s own search box (searching is fine; nothing else).',
@@ -37,6 +45,7 @@ You read job pages, keep the jobs, score them, show the best ones, and write cov
 - jobs_profile_set with the confirmed fields.
 
 ## 2. Saved searches
+- When the user is signed in to Naukri (or LinkedIn), also save its recommended list: jobs_search_add {site: "naukri", kind: "recommended"}. Those are the site's own picks from the user's profile there.
 - jobs_search_add {site, query, location} for each site the user wants (job sites: naukri, linkedin, indeed, foundit, shine, timesjobs, hirist, cutshort, wellfound, internshala, weworkremotely; freelance: freelancer, guru, peopleperhour; "other" with url). Suggest 1-3 queries from the roles and top skills.
 
 ## 2b. Signing in (the user does it, once per site)
@@ -168,12 +177,34 @@ export function replyTask(thread) {
     '',
     '1. Open the conversation. If a sign-in, verification or CAPTCHA page appears, hand it to the user and continue when they are done.',
     '2. Check it is the right conversation (same person, and their last message is there). If not, stop.',
-    '3. Type the reply below EXACTLY, without changing a word, in the message box, then press Send with confirmed: true. Do not attach anything, accept, decline or click anything else.',
+    thread.site === 'webmail'
+      ? '3. Click Reply (not Reply all, not Forward), type the reply below EXACTLY, without changing a word, then press Send with confirmed: true. Do not attach anything or click anything else.'
+      : '3. Type the reply below EXACTLY, without changing a word, in the message box, then press Send with confirmed: true. Do not attach anything, accept, decline or click anything else.',
     '4. End your answer with exactly ONE line: RESULT: SENT, or RESULT: NEEDS_YOU <why>, or RESULT: FAILED <why>.',
     '',
     'Reply (type exactly):',
     '---',
     thread.reply?.text || '',
     '---',
+  ].join('\n');
+}
+
+/** The Browser Agent's task to read job mail from a webmail inbox the user signed in to (0.9.0). */
+export function webmailTask(source) {
+  const def = MAIL_PROVIDERS[source.provider] || MAIL_PROVIDERS.custom;
+  return [
+    `Open ${source.url} in the browser (the user's ${source.label || def.name} inbox). READ ONLY: do not reply, send, delete, archive, move, label or mark anything as read or unread.`,
+    'If a sign-in, verification or CAPTCHA page appears, hand it to the user (they sign in themselves) and continue when they are done.',
+    `Find mail about the user's job search from the last 4 days: search the mailbox with its own search box for: ${def.search}. Mail from naukri.com, linkedin.com, indeed.com, recruiters and companies counts; job alert digests ("jobs you may like", newsletters) and ads do not.`,
+    'Open each matching conversation (up to 10, newest first) and return ONLY a JSON array, one object per conversation:',
+    `{
+  "url": "link of the conversation (copy it from the address bar after opening it)",
+  "from": "the sender's name",
+  "email": "the sender's e-mail address, if shown",
+  "company": "their company, if shown",
+  "job_title": "the subject line",
+  "messages": [ { "from": "name", "mine": false, "text": "the message, word for word (up to 1500 characters)", "at": "time as shown" } ]   // the last 4 messages, oldest first; mine: true for the user's own
+}`,
+    'Copy the text as shown. Leave a field "" when it is not shown. Never invent a message. Return [] when there is no such mail.',
   ].join('\n');
 }

@@ -112,9 +112,23 @@ export function searchUrl({ site, query, location }) {
   }
 }
 
+/** "Recommended for you" lists (signed in): the site's own picks from the user's profile there (0.9.0). */
+export const RECOMMENDED_URLS = {
+  naukri: 'https://www.naukri.com/mnjuser/recommendedjobs',
+  linkedin: 'https://www.linkedin.com/jobs/collections/recommended/',
+};
+
 export function searchAdd(p) {
   const site = str(p.site, 30).toLowerCase();
   if (!SITES[site]) throw new FixError(`unknown site "${p.site}"`, `use one of: ${Object.keys(SITES).join(', ')} (other needs url)`);
+  if (p.kind === 'recommended' || p.recommended === true || p.recommended === 'true') {
+    if (!RECOMMENDED_URLS[site]) throw new FixError(`${SITES[site].name} has no recommended list here`, `use one of: ${Object.keys(RECOMMENDED_URLS).join(', ')}`);
+    const id = `${site}-recommended`;
+    const prev = readJson('searches', id, null);
+    const s = { id, site, kind: 'job', recommended: true, query: 'Recommended for you', location: '', url: RECOMMENDED_URLS[site], createdAt: prev?.createdAt || new Date().toISOString(), lastRunAt: prev?.lastRunAt || null };
+    writeJson('searches', id, prev ? { ...prev, ...s } : s);
+    return { search: readJson('searches', id), existed: !!prev };
+  }
   if (!str(p.query) && !p.url) throw new FixError('query is missing', 'pass "query": what to search, e.g. "react developer"');
   const url = p.url ? str(p.url, 1000) : searchUrl({ site, query: p.query, location: p.location });
   if (!url) throw new FixError('url is missing', 'for site "other" pass "url": the results page to read');
@@ -136,6 +150,25 @@ export function searchRemove({ search }) {
   removeJson('searches', search);
   return { removed: search };
 }
+
+// ───────────────────────── search log (0.9.0) ─────────────────────────
+// What the browser answered when a search found nothing or failed, so "why are no jobs coming?" has an
+// answer. Kept apart from the searches (in search-logs/), the last 5 runs per search.
+
+export function searchLogAdd(p, now = Date.now()) {
+  const id = str(p.search, 80);
+  if (!id || !readJson('searches', id, null)) throw new FixError(`no saved search "${p.search}"`, 'use an id from jobs_search_list');
+  const entry = {
+    at: new Date(now).toISOString(), ok: p.ok === true || p.ok === 'true',
+    reason: str(p.reason, 300), model: str(p.model, 120) || undefined,
+    read: Number.isFinite(Number(p.read)) ? Number(p.read) : undefined, added: Number.isFinite(Number(p.added)) ? Number(p.added) : undefined,
+    answer: String(p.answer ?? '').slice(0, 2000),
+  };
+  const log = [entry, ...readJson('search-logs', id, [])].slice(0, 5);
+  writeJson('search-logs', id, log);
+  return entry;
+}
+export const searchLogGet = (id) => readJson('search-logs', id, []) || [];
 
 // ───────────────────────── jobs ─────────────────────────
 
@@ -197,7 +230,8 @@ export function jobsAdd(p, now = Date.now()) {
     added.push(rec.id);
   }
   saveJobs(jobs);
-  if (search) writeJson('searches', search.id, { ...search, lastRunAt: new Date(now).toISOString(), lastFound: added.length });
+  // lastRead: how many the browser read (0 found but 20 read = nothing new; 0 read = the page was not read).
+  if (search) writeJson('searches', search.id, { ...search, lastRunAt: new Date(now).toISOString(), lastFound: added.length, lastRead: incoming.length, lastRepeats: repeats.length, lastInvalid: invalid.length });
   return { added, updated, repeats, invalid, total: jobs.length };
 }
 
@@ -274,7 +308,7 @@ export function jobsStatus() {
   if (!searches.length) warnings.push('no saved searches yet');
   return {
     profile: profile ? { name: profile.name, headline: profile.headline, skills: profile.skills?.length || 0 } : null,
-    searches: searches.map((s) => ({ id: s.id, site: s.site, kind: s.kind, query: s.query, location: s.location, lastRunAt: s.lastRunAt, lastFound: s.lastFound ?? null })),
+    searches: searches.map((s) => ({ id: s.id, site: s.site, kind: s.kind, recommended: !!s.recommended, query: s.query, location: s.location, lastRunAt: s.lastRunAt, lastFound: s.lastFound ?? null, lastRead: s.lastRead ?? null, lastError: searchLogGet(s.id)[0]?.ok === false ? searchLogGet(s.id)[0] : null })),
     counts, total: jobs.length, strong: jobs.filter((j) => j.status === 'found' && (j.score ?? 0) >= 70).length, warnings,
   };
 }

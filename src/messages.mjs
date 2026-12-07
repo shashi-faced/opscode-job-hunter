@@ -10,6 +10,8 @@ export const REPLY_STATES = ['none', 'waiting', 'sending', 'sent', 'needs_you', 
 /** Inbox pages of the sites (the browser finds Messages in the menu if a site moved it). */
 export const INBOX_URLS = {
   email: '',
+  // Mail read in the browser from a webmail page the user signed in to (0.9.0): Outlook, Yahoo, Zoho…
+  webmail: '',
   naukri: 'https://www.naukri.com/mnjuser/inbox',
   linkedin: 'https://www.linkedin.com/messaging/',
   indeed: 'https://messages.indeed.com/conversations',
@@ -83,6 +85,12 @@ export function messagesAdd(p, jobsApi, now = Date.now()) {
     let t = threads.find((x) => x.id === id);
     if (!t) {
       t = { id, site, url, from, company, job_title: str(raw?.job_title, 200), job: null, messages: [], reply: { state: 'none' }, updatedAt: null };
+      if (site === 'webmail') {
+        // Same rule as e-mail: only mail about the job search is kept.
+        const known = linkJob(t, jobs);
+        if (!known && !looksLikeJobMail({ job_title: t.job_title, messages: msgs })) continue;
+        Object.assign(t, { email, subject: str(raw?.job_title || raw?.subject, 300), source: str(p.source, 60) || undefined });
+      }
       if (site === 'email') {
         // Only mail about the job search is kept: from a company the user found jobs at, or about applying.
         const known = linkJob(t, jobs);
@@ -170,4 +178,56 @@ export function replyState(p, now = Date.now()) {
   if (p.state === 'dismissed') t.needsReply = false;
   save(threads);
   return t;
+}
+
+// ───────────────────────── mail accounts read in the browser (0.9.0) ─────────────────────────
+// Which webmail inboxes the inbox check reads, with the user's sign-in answer. Like the job sites,
+// the user signs in to each one themselves in the browser window: no password is ever stored or asked.
+
+export const MAIL_PROVIDERS = {
+  'gmail-web': { name: 'Gmail', url: 'https://mail.google.com/mail/u/0/#inbox', search: 'newer_than:4d (naukri OR recruiter OR interview OR application OR hiring OR "job")' },
+  outlook: { name: 'Outlook', url: 'https://outlook.live.com/mail/0/inbox', search: 'naukri OR recruiter OR interview OR application OR hiring' },
+  office365: { name: 'Outlook (work)', url: 'https://outlook.office.com/mail/inbox', search: 'naukri OR recruiter OR interview OR application OR hiring' },
+  yahoo: { name: 'Yahoo Mail', url: 'https://mail.yahoo.com/', search: 'naukri recruiter interview' },
+  zoho: { name: 'Zoho Mail', url: 'https://mail.zoho.in/zm/', search: 'naukri recruiter interview' },
+  rediff: { name: 'Rediffmail', url: 'https://mail.rediff.com/', search: 'naukri' },
+  custom: { name: 'Mail', url: '', search: 'recruiter interview' },
+};
+
+const loadSources = () => readJson('mail', 'sources', []);
+const saveSources = (l) => writeJson('mail', 'sources', l);
+
+export function mailSources() { return loadSources(); }
+
+export function mailSourceAdd(p, now = Date.now()) {
+  const provider = str(p.provider, 30).toLowerCase();
+  const def = MAIL_PROVIDERS[provider];
+  if (!def) throw new FixError(`unknown mail provider "${p.provider}"`, `use one of: ${Object.keys(MAIL_PROVIDERS).join(', ')} (custom needs url)`);
+  const url = str(p.url, 500) || def.url;
+  if (!/^https:\/\//.test(url)) throw new FixError('url must start with https://', 'pass the https:// link of the webmail inbox');
+  const label = str(p.label, 80) || def.name;
+  const id = (`${provider}-${label}`).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50);
+  const list = loadSources();
+  const prev = list.find((x) => x.id === id);
+  const src = { id, provider, name: def.name, label, url, signed_in: prev?.signed_in === true, at: prev?.at || null, addedAt: prev?.addedAt || new Date(now).toISOString() };
+  saveSources([...list.filter((x) => x.id !== id), src]);
+  return { source: src, existed: !!prev };
+}
+
+export function mailSourceRemove(p) {
+  const list = loadSources();
+  if (!list.some((x) => x.id === p.id)) throw new FixError(`no mail account "${p.id}"`, 'use an id from jobs_mail_sources');
+  saveSources(list.filter((x) => x.id !== p.id));
+  return { removed: p.id };
+}
+
+/** The user's answer after opening the mail page: signed in or not. Never a password. */
+export function mailSourceMark(p, now = Date.now()) {
+  const list = loadSources();
+  const src = list.find((x) => x.id === p.id);
+  if (!src) throw new FixError(`no mail account "${p.id}"`, 'use an id from jobs_mail_sources');
+  src.signed_in = p.signed_in === true || p.signed_in === 'true';
+  src.at = new Date(now).toISOString();
+  saveSources(list);
+  return src;
 }

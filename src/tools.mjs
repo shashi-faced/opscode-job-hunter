@@ -1,12 +1,13 @@
 // Tools the Opscode app calls: `opscode-jobs tool <name> --b64 <params>` → { ok, text, data }.
-import { FixError } from './store.mjs';
+import { FixError, readJson, writeJson } from './store.mjs';
 import {
   STATUSES, SITES, cvRead, profileGet, profileSet, searchAdd, searchList, searchRemove,
   jobsAdd, jobsScore, jobsList, jobsMark, jobsDigest, jobsStatus, getJob,
   jobsDraft, jobsDrafts, jobsDraftState, DRAFT_STATES, profileGet as profileOf, jobsApi, autoCandidates, pipeline, wonJobs,
+  RECOMMENDED_URLS, searchLogAdd, searchLogGet,
 } from './records.mjs';
-import { guide, browserTask, applyTask, inboxTask, replyTask } from './guide.mjs';
-import { INBOX_URLS, messagesAdd, inbox, getThread, replyDraft, replyState, REPLY_STATES } from './messages.mjs';
+import { guide, browserTask, applyTask, inboxTask, replyTask, webmailTask } from './guide.mjs';
+import { INBOX_URLS, messagesAdd, inbox, getThread, replyDraft, replyState, REPLY_STATES, MAIL_PROVIDERS, mailSources, mailSourceAdd, mailSourceRemove, mailSourceMark } from './messages.mjs';
 import { LIMITS } from './draft.mjs';
 import { questionsList, questionsAdd, questionAnswer, questionRemove, savedAnswers, parseQuestions } from './answers.mjs';
 import { LOGIN_URLS, SITE_NAMES, loginStatus, loginMark, signedIn, searchNeedsSignIn } from './logins.mjs';
@@ -29,7 +30,12 @@ export const TOOL_DEFS = [
     cv_path: S, notes: { type: 'string', description: 'anything else the user wants or does not want' },
   }, required: [] } },
   { name: 'jobs_profile_get', description: 'The saved profile.', parameters: { type: 'object', properties: {}, required: [] } },
-  { name: 'jobs_search_add', description: 'Save a search: a site and what to look for. The results link is built for known sites.', parameters: { type: 'object', properties: { site: siteEnum, query: { type: 'string', description: 'what to search, e.g. "react developer"' }, location: { type: 'string', description: 'city, or "remote" (job sites only)' }, kind: { type: 'string', enum: ['job', 'freelance'] }, url: { type: 'string', description: 'results page link; needed for site "other"' } }, required: ['site'] } },
+  { name: 'jobs_search_add', description: `Save a search: a site and what to look for. The results link is built for known sites. kind "recommended" (no query) saves the site's own "Recommended jobs" list (${Object.keys(RECOMMENDED_URLS).join(', ')}; needs sign-in).`, parameters: { type: 'object', properties: { site: siteEnum, query: { type: 'string', description: 'what to search, e.g. "react developer"' }, location: { type: 'string', description: 'city, or "remote" (job sites only)' }, kind: { type: 'string', enum: ['job', 'freelance', 'recommended'] }, url: { type: 'string', description: 'results page link; needed for site "other"' } }, required: ['site'] } },
+  { name: 'jobs_search_log', description: 'Why a saved search found nothing: what the browser answered on its last runs (failed reads, blocked or signed-out pages).', parameters: { type: 'object', properties: { search: { type: 'string', description: 'search id (default: every search)' } }, required: [] } },
+  { name: 'jobs_mail_sources', description: 'Mail accounts read in the browser for job mail (Naukri and recruiter mail in Outlook, Yahoo, Zoho, Gmail on the web…), and whether the user said they are signed in.', parameters: { type: 'object', properties: {}, required: [] } },
+  { name: 'jobs_mail_source_add', description: 'Add a mail account to check for job mail, read in the browser with the user\'s own sign-in. Then open its page with open_sign_in, ask the user to sign in, and record the answer with jobs_mail_source_mark.', parameters: { type: 'object', properties: { provider: { type: 'string', enum: Object.keys(MAIL_PROVIDERS) }, url: { type: 'string', description: 'the inbox link (custom, or another address)' }, label: { type: 'string', description: 'e.g. "work mail"' } }, required: ['provider'] } },
+  { name: 'jobs_mail_source_remove', description: 'Stop checking a mail account.', parameters: { type: 'object', properties: { id: S }, required: ['id'] } },
+  { name: 'jobs_mail_source_mark', description: 'Record the user\'s answer: signed in to that mail account in the browser, or not. Never ask for or record a password or code.', parameters: { type: 'object', properties: { id: S, signed_in: { type: 'boolean' } }, required: ['id', 'signed_in'] } },
   { name: 'jobs_search_list', description: 'Saved searches, each with the exact task to hand the Browser Agent (browser_task).', parameters: { type: 'object', properties: {}, required: [] } },
   { name: 'jobs_search_remove', description: 'Remove a saved search.', parameters: { type: 'object', properties: { search: { type: 'string', description: 'search id' } }, required: ['search'] } },
   { name: 'jobs_add', description: 'Save the jobs the browser read from a results or job page. Repeats are skipped; a longer description updates the job.', parameters: { type: 'object', properties: { site: siteEnum, search: { type: 'string', description: 'saved search id this came from' }, jobs: { type: 'array', items: { type: 'object' }, description: 'jobs in the format from jobs_guide' } }, required: ['site', 'jobs'] } },
@@ -55,7 +61,7 @@ const line = (j, i) => `${i != null ? `${i + 1}. ` : ''}[${j.score ?? '–'}] ${
 const draftLine = (j) => `- ${j.title}${j.company ? ` — ${j.company}` : ''} (${j.site}, id ${j.id}): ${j.draft.kind.replace('_', ' ')}, ${j.draft.words} words, ${j.draft.state.replace('_', ' ')}${j.draft.note ? ` — ${j.draft.note}` : ''}`;
 
 /** Tools only the app calls (not in TOOL_DEFS, so the agent never has them): the user's decision and the browser's result. */
-export const APP_TOOLS = ['jobs_questions_add', 'jobs_question_remove', 'jobs_draft_state', 'jobs_apply_task', 'jobs_inbox_task', 'jobs_messages_add', 'jobs_reply_state', 'jobs_reply_task', 'jobs_auto_candidates', 'jobs_pipeline', 'jobs_won'];
+export const APP_TOOLS = ['jobs_questions_add', 'jobs_question_remove', 'jobs_draft_state', 'jobs_apply_task', 'jobs_inbox_task', 'jobs_messages_add', 'jobs_reply_state', 'jobs_reply_task', 'jobs_auto_candidates', 'jobs_pipeline', 'jobs_won', 'jobs_search_log_add', 'jobs_webmail_task', 'jobs_schedule_lock'];
 const threadLine = (t) => `- ${t.from || t.company}${t.company && t.from ? ` (${t.company})` : ''} on ${t.site}, id ${t.id}${t.job ? `, job ${t.job}` : ''}${t.signal ? ` [${t.signal}]` : ''}${t.sensitive ? ' ⚠ money or commitment' : ''}: "${(t.messages.filter((m) => !m.mine).at(-1)?.text || '').slice(0, 200)}"${t.reply?.state && t.reply.state !== 'none' ? ` — reply ${t.reply.state.replace('_', ' ')}` : ''}`;
 
 const searchListText = (l) => (l.length ? l.map((s) => `- ${s.id}: ${SITES[s.site].name}, "${s.query}"${s.location ? ` in ${s.location}` : ''} (last run ${s.lastRunAt || 'never'})`).join('\n') + '\nEach has browser_task in data: hand it to the Browser Agent word for word.' : 'No saved searches yet. Add one with jobs_search_add.');
@@ -77,6 +83,43 @@ const RUN = {
     return { text: searchListText(l), data: l };
   },
   jobs_search_remove: (p) => { const r = searchRemove(p); return { text: `Removed search ${r.removed}.`, data: r }; },
+  jobs_search_log: (p) => {
+    const ids = p.search ? [String(p.search)] : searchList().map((s) => s.id);
+    const l = ids.map((id) => ({ search: id, runs: searchLogGet(id) }));
+    const t = l.map((x) => `- ${x.search}: ${x.runs.length ? x.runs.map((r) => `${r.at.slice(0, 16).replace('T', ' ')} ${r.ok ? 'ok' : 'FAILED'}${r.read != null ? `, read ${r.read}` : ''}${r.added != null ? `, new ${r.added}` : ''}${r.reason ? ` — ${r.reason}` : ''}${r.model ? ` (model ${r.model})` : ''}`).join('\n    ') : 'no runs logged yet'}`).join('\n');
+    return { text: t || 'No saved searches.', data: l };
+  },
+  jobs_search_log_add: (p) => { const e = searchLogAdd(p); return { text: `Logged: ${e.ok ? 'ok' : `failed — ${e.reason}`}.`, data: e }; },
+  jobs_mail_sources: () => {
+    const l = mailSources();
+    return { text: l.length ? l.map((x) => `- ${x.id}: ${x.label} (${x.url}) — ${x.signed_in ? 'signed in' : 'not signed in yet'}`).join('\n') : 'No mail accounts yet. Add one with jobs_mail_source_add.', data: l };
+  },
+  jobs_mail_source_add: (p) => { const r = mailSourceAdd(p); return { text: `${r.existed ? 'Updated' : 'Added'} ${r.source.label} (${r.source.url}). Open it with open_sign_in, ask the user to sign in themselves, then jobs_mail_source_mark.`, data: r.source }; },
+  jobs_mail_source_remove: (p) => { const r = mailSourceRemove(p); return { text: `Stopped checking ${r.removed}.`, data: r }; },
+  jobs_mail_source_mark: (p) => { const r = mailSourceMark(p); return { text: `${r.label}: ${r.signed_in ? 'signed in, as the user said. Its job mail is read on each inbox check.' : 'not signed in yet.'}`, data: r }; },
+  // Which app runs the timed searches (0.9.0): the desktop app and Opscode Server on one computer share this
+  // data and the browser profile, so only one of them runs. The holder renews it every few minutes; a
+  // lock not renewed for 10 minutes is free. The server (prefer) takes it over from the desktop.
+  jobs_schedule_lock: (p) => {
+    const now = Number(p.now) || Date.now();
+    const ttl = 10 * 60_000;
+    const owner = String(p.owner || '');
+    const cur = readJson('schedule', 'lock', null);
+    const fresh = cur && now - Number(cur.beat || 0) < ttl;
+    if (p.peek || !owner) return { text: fresh ? `Held by ${cur.owner}.` : 'Free.', data: { held: false, owner: fresh ? cur.owner : null, beat: cur?.beat || null } };
+    if (p.release) {
+      if (cur?.owner === owner) writeJson('schedule', 'lock', { ...cur, beat: 0 });
+      return { text: 'Released.', data: { held: false, owner: null } };
+    }
+    if (fresh && cur.owner !== owner && !(p.prefer && cur.owner !== 'server')) return { text: `Held by ${cur.owner}.`, data: { held: false, owner: cur.owner, beat: cur.beat } };
+    writeJson('schedule', 'lock', { owner, pid: Number(p.pid) || null, beat: now });
+    return { text: `Held by ${owner}.`, data: { held: true, owner, beat: now } };
+  },
+  jobs_webmail_task: (p) => {
+    const src = mailSources().find((x) => x.id === p.id);
+    if (!src) throw new FixError(`no mail account "${p.id}"`, 'use an id from jobs_mail_sources');
+    return { text: webmailTask(src), data: src };
+  },
   jobs_add: (p) => {
     const r = jobsAdd(p);
     const t = [`Added ${r.added.length} new job(s), updated ${r.updated.length}, skipped ${r.repeats.length} already known.`];
